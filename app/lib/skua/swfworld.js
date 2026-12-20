@@ -117,8 +117,10 @@ const INVENTORY_READS = ['hasInventoryCategories', 'inventoryBagUsedSlots', 'inv
 const NO_BAG_CHANGE = new Set(['isTrue', 'isNull', 'getGameObject', 'getGameObjectS', 'getGameObjectKey', 'getArrayObject', 'selectArrayObjects',
   'isLoggedIn', 'isKicked', 'walkTo', 'untargetSelf', 'attackPlayer', 'getAvatar', 'getLoadouts', 'gender', 'rejectExcept', 'jumpCorrectRoom',
   'disableDeathAd', 'skipCutscenes', 'hidePlayers', 'disableFX', 'killLag', 'availableMonsters', 'getMonsters', 'getTargetMonster',
-  'attackMonsterName', 'attackMonsterID', 'canUseSkill', 'useSkill', 'infiniteRange', 'magnetize', 'magnetise', 'buyItemByName', 'buyItemByID',
-  'getShopItem', 'getShopItemByID', 'getSubjectAuras', 'rebuildAuraArray', 'HasAnyActiveAura', 'GetAurasValue', 'GetPlayerAura',
+  'attackMonsterName', 'attackMonsterID', 'selectMonsterName', 'selectMonsterID', 'canUseSkill', 'skillCooldownRemaining',
+  'globalCooldownRemaining', 'useSkill', 'infiniteRange', 'magnetize', 'magnetise', 'buyItemByName', 'buyItemByID',
+  'getShopItem', 'getShopItemByID', 'getSubjectAuras', 'rebuildAuraArray', 'HasAnyActiveAura', 'GetAurasValue', 'GetAuraRuleStacks',
+  'GetPlayerAura',
   'GetMonsterAuraByName', 'GetMonsterAuraByID', 'rebuilduoTree', 'rebuildmonTree', 'catchPackets', 'sendClientPacket', 'clickServer',
   'connectToServer', 'lnkCreate', 'lnkGetChild', 'lnkGetArray', 'lnkDestroy', 'lnkGetValue', 'fcCreate', 'fcPush', 'fcPushDirect', 'fcClear',
   'fcCallFlash', 'fcCall', 'modEnable', 'modDisable', 'setBackgroundValues', 'loadClient', 'injectScript', ...INVENTORY_READS]);
@@ -152,8 +154,9 @@ const MIRROR = [
 // Calls that only read: they change nothing the mirror or the revisions show, so engine.js skips its sync after them
 // (canUseSkill alone is ~40 % of all calls). Anything else marks the model dirty (SwfWorld.dirty).
 const PURE = new Set(['isTrue', 'isNull', 'getGameObject', 'getGameObjectS', 'getGameObjectKey', 'getArrayObject', 'selectArrayObjects',
-  'isLoggedIn', 'isKicked', 'getAvatar', 'getLoadouts', 'gender', 'availableMonsters', 'getMonsters', 'canUseSkill', 'getShopItem',
-  'getShopItemByID', 'getSubjectAuras', 'rebuildAuraArray', 'HasAnyActiveAura', 'GetAurasValue', 'GetPlayerAura', 'GetMonsterAuraByName',
+  'isLoggedIn', 'isKicked', 'getAvatar', 'getLoadouts', 'gender', 'availableMonsters', 'getMonsters', 'canUseSkill',
+  'skillCooldownRemaining', 'globalCooldownRemaining', 'getShopItem', 'getShopItemByID', 'getSubjectAuras', 'rebuildAuraArray',
+  'HasAnyActiveAura', 'GetAurasValue', 'GetAuraRuleStacks', 'GetPlayerAura', 'GetMonsterAuraByName',
   'GetMonsterAuraByID', 'rebuilduoTree', 'rebuildmonTree', 'lnkGetValue', 'getTargetMonster',   // marks dirty itself when it drops a dead target
   'callGameFunction0|world.myAvatar.pMC.artLoaded', 'callGameFunction|world.isQuestInProgress', 'callGameFunction|world.getQuestValue',
   'callGameFunction|world.maximumQuestTurnIns', ...INVENTORY_READS]);
@@ -2019,6 +2022,7 @@ class SwfWorld {
       case 'inventoryHasSpaceFor': return String(this.hasSpaceFor(this.parseArg(a[0]), Number(a[1] === undefined ? 1 : a[1]), a[2] === true || a[2] === 'true', this.parseArg(a[3])));
       case 'getUnmetPurchaseRequirements': return JSON.stringify(this.unmetPurchase(Number(a[0]), Number(a[1]), a[2] === undefined ? -1 : Number(a[2])));
       case 'GetAuraSnapshots': return JSON.stringify(this.auraSnapshots(a[0]));
+      case 'GetAuraRuleStacks': return this.auraRuleStacks(a[0], a[1]);
       // World.as (skua)
       case 'jumpCorrectRoom': this.w.moveToCell(String(a[0]), String(a[1] || 'Spawn'), a[3] === true || a[3] === 'true'); return null;
       case 'disableDeathAd': this.game.userPreference.data.bDeathAd = !a[0]; return null;
@@ -2035,11 +2039,21 @@ class SwfWorld {
       }
       case 'attackMonsterName': return this.attack(this.bestMonster((m) => a[0] === '*' || lc(m.objData.strMonName).includes(lc(a[0]))));
       case 'attackMonsterID': return this.attack(this.bestMonster((m) => Number(m.objData.MonMapID) === Number(a[0]) || Number(m.objData.MonID) === Number(a[0])));
+      case 'selectMonsterName': return this.selectMonster(this.bestMonster((m) => a[0] === '*' || lc(m.objData.strMonName).includes(lc(a[0]))));
+      case 'selectMonsterID': return this.selectMonster(this.bestMonster((m) => Number(m.objData.MonMapID) === Number(a[0]) || Number(m.objData.MonID) === Number(a[0])));
       // Skills.as
       case 'canUseSkill': {
         const s = (this.w.actions.active || [])[Number(a[0])];
-        const t = this.w.myAvatar.target;
-        return String(!!(t && t.dataLeaf && Number(t.dataLeaf.intHP) > 0 && s && this.skuaTimeCheck(s) && s.isOK && !s.skillLock && !s.lock));
+        const ignoreTarget = a[1] === true || a[1] === 'true' || Number(a[1]) === 1;
+        return String(!!(s && s.isOK && !s.skillLock && !s.lock && this.skillTimeLeft(s) <= 0 && this.canActSkill(s, ignoreTarget)));
+      }
+      case 'skillCooldownRemaining': {
+        const s = (this.w.actions.active || [])[Number(a[0])];
+        return String(s ? this.skillTimeLeft(s) : 0);
+      }
+      case 'globalCooldownRemaining': {
+        const left = Math.max(0, Number(this.w.GCD || 0) - (Date.now() - Number(this.w.GCDTS || 0)));
+        return String(Number.isFinite(left) ? left : 0);
       }
       case 'useSkill': {
         const s = (this.w.actions.active || [])[Number(a[0])];
@@ -2228,6 +2242,73 @@ class SwfWorld {
     this.w.setTarget(target);
     this.w.approachTarget();
     return 'true';
+  }
+
+  // Monster.selectTarget: targets only, without walking or starting auto attack.
+  selectMonster(target) {
+    if (!target || !target.pMC) return 'false';
+    this.w.setTarget(target);
+    return 'true';
+  }
+
+  // Skills.timeLeft (skua.swf): milliseconds until the global cooldown and the skill's own cooldown (with haste) both end.
+  skillTimeLeft(skill) {
+    if (!skill) return 0;
+    const w = this.w;
+    const now = Date.now();
+    const leaf = w.myAvatar ? w.myAvatar.dataLeaf : null;
+    const haste = leaf && leaf.sta ? Number(leaf.sta.$tha) : 0;
+    const hasteMultiplier = 1 - Math.min(Math.max(Number.isNaN(haste) ? 0 : haste, -1), 0.5);
+    const cooldown = Number(skill.OldCD !== undefined && skill.OldCD !== null ? skill.OldCD : skill.cd);
+    const own = Math.round(cooldown * hasteMultiplier) - (now - Number(skill.ts || 0));
+    const global = Number(w.GCD || 0) - (now - Number(w.GCDTS || 0));
+    const left = Math.max(0, own, global);
+    return Number.isFinite(left) ? left : 0;
+  }
+
+  // Skills.canAct: target, mana, potion slot and stuns, as World.testAction checks before using a skill.
+  canActSkill(skill, ignoreTarget) {
+    const w = this.w;
+    const leaf = w.myAvatar ? w.myAvatar.dataLeaf : null;
+    if (leaf == null || leaf.sta == null) return false;
+    if (!ignoreTarget && skill.tgt !== 's' && skill.tgt !== 'f') {
+      const target = w.myAvatar.target;
+      if (target == null || target.dataLeaf == null || Number(target.dataLeaf.intHP) <= 0) return false;
+    }
+    if (skill.mp !== undefined && skill.mp !== null) {
+      const cmc = leaf.sta.$cmc === undefined ? 1 : Number(leaf.sta.$cmc);
+      if (Math.round(Number(skill.mp) * cmc) > Number(leaf.intMP)) return false;
+    }
+    if (skill.ref === 'i1' && (skill.sArg1 === '' || skill.sArg1 === undefined || skill.sArg1 === null
+      || (w.lockdownPots && Date.now() - Number(w.lockdownPotsTS || 0) <= 5000))) return false;
+    if (Array.isArray(leaf.auras)) {
+      for (const aura of leaf.auras) {
+        const category = aura && aura.cat != null ? String(aura.cat).replace(/\s+/g, '').toLowerCase() : '';
+        if (category === 'stun' || category === 'stone' || category === 'paralyze' || category === 'disable' || category === 'disabled') return false;
+      }
+    }
+    return true;
+  }
+
+  // Auras.GetAuraRuleStacks: HUD stack count or the summed aura values, whichever is higher.
+  auraRuleStacks(subject, auraName) {
+    const w = this.w;
+    const leaf = subject === 'Self' ? w.uoTree[w.me] : (w.myAvatar.target != null ? w.myAvatar.target.dataLeaf : null);
+    if (leaf == null || auraName == null) return '0';
+    const key = lc(auraName);
+    let hud = 0;
+    if (leaf.hudAuras != null) {
+      for (const [hudName, a] of Object.entries(leaf.hudAuras)) {
+        if (lc(hudName) === key && a != null) hud = Math.max(hud, Math.trunc(Number(a.n)) || 0);
+      }
+    }
+    let values = 0;
+    for (const aura of this.rebuildAuras(leaf.auras)) {
+      if (lc(aura.nam) !== key) continue;
+      const value = Number(aura.val);
+      values += Number.isNaN(value) ? 1 : value;
+    }
+    return String(Math.max(hud, values));
   }
 
   // Skills.actionTimeCheck (skua's copy: the global cooldown always applies, auto attack included)
