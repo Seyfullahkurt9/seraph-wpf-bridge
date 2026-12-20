@@ -1,0 +1,294 @@
+name: Sync upstream seraph
+
+on:
+  schedule:
+    - cron: '27 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-seraph
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  UPSTREAM_REPO: Ezzeldeen2006/seraph
+  UPSTREAM_BRANCH: main
+  TARGET_BRANCH: headless-bridge
+
+jobs:
+  sync:
+    name: Check and safely sync Ezzeldeen2006/seraph
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout seraph-wpf-bridge working branch
+        uses: actions/checkout@v4
+        with:
+          ref: headless-bridge
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Set up Node.js for bridge syntax checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fetch upstream and sync on a temporary branch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          git remote remove upstream 2>$null
+          git remote add upstream "https://github.com/$env:UPSTREAM_REPO.git"
+          git fetch --no-tags upstream "$env:UPSTREAM_BRANCH"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $upstreamSha = (git rev-parse FETCH_HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Upstream $env:UPSTREAM_REPO@$env:UPSTREAM_BRANCH is $upstreamSha"
+
+          git merge-base --is-ancestor $upstreamSha HEAD
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host 'Already up to date; no upstream commits to sync.'
+            exit 0
+          }
+          if ($LASTEXITCODE -ne 1) { exit $LASTEXITCODE }
+
+          $mergeBase = (git merge-base HEAD $upstreamSha).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not determine a merge base between target branch and upstream.'
+          }
+
+          $watchedPaths = @(
+            'app/lib/net/headless.js',
+            'app/lib/net/protocol.js',
+            'app/lib/skua/engine.js',
+            'app/lib/skua/swfworld.js',
+            'engine/SKUA_COMMIT',
+            'app/skua-version.txt'
+          )
+          $changedFiles = @(git diff --name-only "$mergeBase..$upstreamSha")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $relevantFiles = @($changedFiles | Where-Object { $watchedPaths -contains $_ })
+
+          if ($relevantFiles.Count -eq 0) {
+            Write-Host 'Upstream changed none of the watched bridge/protocol/Skua-pin files; skipping.'
+            exit 0
+          }
+
+          $latestRelease = ''
+          $releaseTag = gh api "repos/$env:UPSTREAM_REPO/releases/latest" --jq '.tag_name' 2>$null
+          if ($LASTEXITCODE -eq 0 -and $releaseTag) {
+            $latestRelease = (($releaseTag -join '') | Out-String).Trim()
+          }
+          $latestReleaseDisplay = if ($latestRelease) { $latestRelease } else { 'none found' }
+
+          $short = $upstreamSha.Substring(0, 8)
+          $syncBranch = "sync/upstream-$short"
+
+          $prsJson = (gh pr list --repo $env:GITHUB_REPOSITORY --state open --limit 100 --json number,headRefName) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $openPrs = @()
+          if (-not [string]::IsNullOrWhiteSpace($prsJson)) {
+            $parsedPrs = $prsJson | ConvertFrom-Json
+            if ($null -ne $parsedPrs) { $openPrs = @($parsedPrs) }
+          }
+          if ($openPrs | Where-Object { $_.headRefName -eq $syncBranch }) {
+            Write-Host "An open PR already exists for $syncBranch; skipping."
+            exit 0
+          }
+
+          $existingRemoteBranch = (git ls-remote --heads origin $syncBranch) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not [string]::IsNullOrWhiteSpace($existingRemoteBranch)) {
+            Write-Host "Remote branch $syncBranch already exists without an open PR; skipping to avoid overwriting it."
+            exit 0
+          }
+
+          $commitCountText = ((git rev-list --count "$mergeBase..$upstreamSha") -join '').Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $commitCount = [int]$commitCountText
+          $commitList = @(git log -n 50 --format='- %h %s' "$mergeBase..$upstreamSha")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $commitSummary = $commitList -join "`n"
+          if ($commitCount -gt 50) {
+            $commitSummary += "`n- ... and $($commitCount - 50) more commits"
+          }
+
+          $relevantSummary = ($relevantFiles | ForEach-Object { "- $_" }) -join "`n"
+
+          git switch -c $syncBranch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $null = git merge --no-ff --no-edit $upstreamSha 2>&1
+          $mergeExit = $LASTEXITCODE
+
+          function Update-SyncIssue {
+            param(
+              [string]$Title,
+              [string]$Body,
+              [string]$FileName
+            )
+
+            $bodyFile = Join-Path $env:RUNNER_TEMP $FileName
+            Set-Content -LiteralPath $bodyFile -Value $Body -Encoding utf8
+
+            $issuesJson = (gh issue list --repo $env:GITHUB_REPOSITORY --state open --limit 100 --json number,title) -join "`n"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $openIssues = @()
+            if (-not [string]::IsNullOrWhiteSpace($issuesJson)) {
+              $parsedIssues = $issuesJson | ConvertFrom-Json
+              if ($null -ne $parsedIssues) { $openIssues = @($parsedIssues) }
+            }
+            $existingIssue = $openIssues | Where-Object { $_.title -eq $Title } | Select-Object -First 1
+
+            if ($existingIssue) {
+              Write-Host "Updating existing issue #$($existingIssue.number)."
+              gh issue edit $existingIssue.number --repo $env:GITHUB_REPOSITORY --body-file $bodyFile
+            }
+            else {
+              Write-Host "Opening issue: $Title"
+              gh issue create --repo $env:GITHUB_REPOSITORY --title $Title --body-file $bodyFile
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          if ($mergeExit -ne 0) {
+            $conflictFiles = @(git diff --name-only --diff-filter=U)
+            $conflictSummary = if ($conflictFiles.Count -gt 0) {
+              ($conflictFiles | ForEach-Object { "- $_" }) -join "`n"
+            }
+            else {
+              '(no unmerged paths reported; inspect the workflow log for the merge error)'
+            }
+
+            git merge --abort 2>$null
+            if (Test-Path -LiteralPath '.git/MERGE_HEAD') {
+              git reset --hard HEAD 2>$null
+            }
+
+            $issueTitle = "Upstream sync conflict: $env:UPSTREAM_REPO@$short"
+            $issueBody = @(
+              "Automated sync of $env:UPSTREAM_REPO ($env:UPSTREAM_BRANCH) into $env:TARGET_BRANCH could not be merged cleanly.",
+              '',
+              "- Upstream commit: $upstreamSha",
+              "- Latest upstream release: $latestReleaseDisplay",
+              "- Commits in range: $commitCount",
+              "- Merge base: $mergeBase",
+              '',
+              '### Watched files changed upstream',
+              '',
+              $relevantSummary,
+              '',
+              '### Conflicting files',
+              '',
+              $conflictSummary,
+              '',
+              '### Upstream commits (newest first, up to 50)',
+              '',
+              $commitSummary,
+              '',
+              "The temporary merge was aborted and nothing was pushed. Resolve locally on a branch from $env:TARGET_BRANCH, then open a PR.",
+              '',
+              'Upstream-SHA: ' + $upstreamSha
+            ) -join "`n"
+
+            Update-SyncIssue -Title $issueTitle -Body $issueBody -FileName "seraph-upstream-conflict-$short.md"
+            exit 0
+          }
+
+          $bridgeFiles = @(
+            'app/wpf-bridge.js',
+            'app/lib/net/headless.js',
+            'app/lib/net/protocol.js',
+            'app/lib/skua/engine.js',
+            'app/lib/skua/swfworld.js'
+          )
+          $validationFailures = @()
+          foreach ($file in $bridgeFiles) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+              $validationFailures += "- $file (missing)"
+              continue
+            }
+            $output = & node --check $file 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              $validationFailures += "- $file`n  $((($output | Out-String).Trim() -replace "`r?`n", "`n  "))"
+            }
+          }
+
+          if ($validationFailures.Count -gt 0) {
+            git reset --hard ORIG_HEAD
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $issueTitle = "Upstream sync validation failed: $env:UPSTREAM_REPO@$short"
+            $failureSummary = $validationFailures -join "`n"
+            $issueBody = @(
+              "Automated sync of $env:UPSTREAM_REPO ($env:UPSTREAM_BRANCH) into $env:TARGET_BRANCH merged cleanly but failed Node.js syntax validation.",
+              '',
+              "- Upstream commit: $upstreamSha",
+              "- Latest upstream release: $latestReleaseDisplay",
+              "- Commits in range: $commitCount",
+              "- Merge base: $mergeBase",
+              '',
+              '### Validation failures',
+              '',
+              $failureSummary,
+              '',
+              '### Watched files changed upstream',
+              '',
+              $relevantSummary,
+              '',
+              '### Upstream commits (newest first, up to 50)',
+              '',
+              $commitSummary,
+              '',
+              "The temporary merge was discarded and nothing was pushed. Fix on a branch from $env:TARGET_BRANCH, then open a PR.",
+              '',
+              'Upstream-SHA: ' + $upstreamSha
+            ) -join "`n"
+
+            Update-SyncIssue -Title $issueTitle -Body $issueBody -FileName "seraph-upstream-validation-$short.md"
+            exit 0
+          }
+
+          $prTitle = "Upstream sync: $env:UPSTREAM_REPO@$short"
+          $prBody = @(
+            "Automated upstream sync from $env:UPSTREAM_REPO ($env:UPSTREAM_BRANCH) into $env:TARGET_BRANCH.",
+            '',
+            "- Upstream repository: https://github.com/$env:UPSTREAM_REPO",
+            "- Upstream branch: $env:UPSTREAM_BRANCH",
+            "- Upstream commit: $upstreamSha",
+            "- Latest upstream release: $latestReleaseDisplay",
+            "- Commits included: $commitCount",
+            '',
+            '### Watched files changed upstream',
+            '',
+            $relevantSummary,
+            '',
+            '### Upstream commits (newest first, up to 50)',
+            '',
+            $commitSummary,
+            '',
+            '### Verification',
+            'The merge completed cleanly on a temporary sync branch and `node --check` passed for wpf-bridge.js and the bridge/protocol/engine/swfworld files. Review the diff and wait for any checks before merging.',
+            '',
+            'Upstream-SHA: ' + $upstreamSha
+          ) -join "`n"
+
+          $prFile = Join-Path $env:RUNNER_TEMP "seraph-upstream-pr-$short.md"
+          Set-Content -LiteralPath $prFile -Value $prBody -Encoding utf8
+
+          git push origin $syncBranch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $prUrl = gh pr create --repo $env:GITHUB_REPOSITORY --base $env:TARGET_BRANCH --head $syncBranch --title $prTitle --body-file $prFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Created PR: $prUrl"

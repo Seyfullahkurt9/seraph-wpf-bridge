@@ -170,6 +170,10 @@ class SkuaEngine extends EventEmitter {
     this.client = client;
     this.id = client.id;
     this.opts = opts;
+    // WPF host mode (app/wpf-bridge.js): the Skua engine is the WPF process itself; opts.io.output carries the same
+    // JSON lines the child host's stdout would, and the bridge feeds incoming lines to onLine(). Default mode unchanged.
+    this.external = !!opts.externalHost;
+    this.io = opts.io || null;
     this.dir = path.join(P.account(client.id), 'skua');
     this.proc = null;
     this.ready = null;
@@ -219,6 +223,7 @@ class SkuaEngine extends EventEmitter {
   // Start the host once; later calls reuse it.
   start() {
     if (this.ready) return this.ready;
+    if (this.external) return this.startExternal();
     const host = hostCommand();
     if (!host) return Promise.reject(new Error('the Skua engine is not installed (engine/bin missing)'));
     seedData(this.dir);
@@ -306,6 +311,28 @@ class SkuaEngine extends EventEmitter {
     return this.ready.then(() => this.command({ op: 'loaded' }));
   }
 
+  // External host (WPF): no child process, no readline here - wpf-bridge.js owns the single stdin reader and calls
+  // onLine() for every non-command line. Packet forwarding, call answering, revisions and the mirror are the same
+  // code paths as the normal engine, so swfworld/headless behaviour is identical.
+  startExternal() {
+    if (!this.io || !this.io.output) return Promise.reject(new Error('external host mode needs opts.io.output'));
+    seedData(this.dir);
+    this._sent = { rev: null, mirror: {} };
+    this.proc = { external: true };   // truthy guard used by send/syncState/forward*; never killed
+    this.syncState(true);
+    clearInterval(this._syncTimer);
+    this._syncTick = 0;
+    this._syncTimer = setInterval(() => this.syncState(++this._syncTick % 10 === 0), 100);
+    if (this._syncTimer.unref) this._syncTimer.unref();
+    this.attach();
+    // WPF runs Skua's scripts in-process: script login/logout/connect events must work even though no child engine
+    // reported a script start (normal mode gates those handlers on this.running).
+    this.running = true;
+    this.ready = Promise.resolve(true);
+    this.emit('ready');
+    return this.ready;
+  }
+
   attach() {
     const c = this.client;
     if (c.headless) {
@@ -327,6 +354,11 @@ class SkuaEngine extends EventEmitter {
   }
 
   send(o) {
+    if (this.external) {
+      if (!this.io || !this.io.output || this.io.output.writable === false) return;
+      try { this.io.output.write(JSON.stringify(o) + '\n'); } catch (e) { this.log('debug', `bridge pipe: ${e.message}`); }
+      return;
+    }
     if (!this.proc || !this.proc.stdin.writable || this.proc.exitCode !== null) return;
     try { this.proc.stdin.write(JSON.stringify(o) + '\n'); } catch (e) { this.log('debug', `engine pipe: ${e.message}`); }
   }
@@ -619,6 +651,7 @@ class SkuaEngine extends EventEmitter {
   dispose() {
     clearInterval(this._syncTimer);
     this.detach();
+    if (this.external) { this.proc = null; return; }
     if (this.proc) {
       try { this.send({ t: 'cmd', op: 'exit' }); } catch (e) { /* gone */ }
       const p = this.proc;

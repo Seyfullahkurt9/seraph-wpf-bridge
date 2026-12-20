@@ -191,7 +191,10 @@ class HeadlessClient extends EventEmitter {
     return room.sort((a, b) => a.iCount - b.iCount)[0] || usable[0];
   }
 
-  connect(server, info) {
+  async connect(server, info) {
+    // AQW refuses logins from an old game client version; refresh the version the game SWF expects before the
+    // login message is sent (cached; AQW_GAME_VERSION overrides the check).
+    try { await protocol.resolveClientVersion(); } catch (e) { /* fallback version is used */ }
     return new Promise((resolve, reject) => {
       const sock = net.connect(server.iPort, server.sIP);
       this.sock = sock;
